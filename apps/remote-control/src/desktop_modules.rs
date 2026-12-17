@@ -28,6 +28,7 @@ mod desktop_icons;
 mod encode;
 #[cfg_attr(target_os = "macos", path = "mac/gamepad.rs")]
 mod gamepad;
+mod game_mouse_state;
 #[cfg(windows)]
 mod gdi;
 #[cfg_attr(target_os = "macos", path = "mac/enctest.rs")]

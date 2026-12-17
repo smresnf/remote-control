@@ -15,7 +15,7 @@ use std::{
     cell::Cell,
     sync::{
         Arc, LazyLock, Mutex, OnceLock, RwLock,
-        atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicIsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -164,7 +164,7 @@ impl WindowState {
     }
 }
 
-static STATE: OnceLock<Arc<WindowState>> = OnceLock::new();
+pub(crate) static STATE: OnceLock<Arc<WindowState>> = OnceLock::new();
 
 pub(crate) fn invalidate_absolute_position() {
     if let Some(s) = STATE.get() {
