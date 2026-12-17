@@ -178,10 +178,6 @@ impl Action {
         Self::GameMouse,
     ];
 
-    pub(crate) fn supported_on_current_platform(self) -> bool {
-        !cfg!(target_os = "macos") || self != Self::GameMouse
-    }
-
     pub(crate) fn setting(self) -> &'static str {
         match self {
             Self::Boss => "hk_boss",
@@ -222,13 +218,6 @@ impl Hotkeys {
     ) -> Result<Self, &'static str> {
         let mut entries = self.0;
         entries[action as usize] = binding;
-        if let Some(h) = binding && action.supported_on_current_platform() {
-            for (i, other) in Action::ALL.into_iter().enumerate() {
-                if !other.supported_on_current_platform() && entries[i] == Some(h) {
-                    entries[i] = None;
-                }
-            }
-        }
         Self::new(entries)
     }
 

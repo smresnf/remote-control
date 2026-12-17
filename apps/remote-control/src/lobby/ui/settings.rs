@@ -100,8 +100,7 @@ impl App {
                 ui.painter().hline(ui.max_rect().x_range(), top, Stroke::new(1.0, c.sep));
                 Frame::NONE.inner_margin(Margin { left: 48, right: 20, top: 6, bottom: 10 }).show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    let actions = Action::ALL.into_iter().filter(|a| a.supported_on_current_platform());
-                    for (i, action) in actions.enumerate() {
+                    for (i, action) in Action::ALL.into_iter().enumerate() {
                         let label = match action {
                             #[cfg(windows)]
                             Action::Boss => tr("老板键（全局）", "Boss mode (global)"),

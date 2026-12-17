@@ -21,6 +21,7 @@ use crate::{
     view::CtrlTx,
 };
 
+pub(crate) use crate::macviewer::game_mouse;
 #[allow(unused_imports)]
 pub use crate::macviewer::{Handle, close, create, fullscreen, initial_client_size, picture, refresh_chrome, run_loop, toggle_fullscreen};
 
@@ -166,6 +167,7 @@ pub fn clear_vdisplay_error() {
 
 pub fn set_no_display(on: bool) {
     if NO_DISPLAY.swap(on, Ordering::SeqCst) != on {
+        if on { game_mouse::request_stop(); }
         crate::toolbar::refresh();
     }
 }
@@ -239,6 +241,11 @@ pub(crate) fn send_input(msg: Msg) {
     if let Some(s) = STATE.get()
         && s.input
     {
+        if matches!(msg, Msg::ReleaseAll) {
+            game_mouse::clear_buttons();
+        } else if matches!(msg, Msg::MouseButton { .. } | Msg::Wheel { .. } | Msg::Key { .. }) {
+            game_mouse::flush();
+        }
         let _ = s.ctrl.send(msg);
     }
 }
@@ -317,6 +324,7 @@ pub fn select_monitor_index(index: usize) {
     {
         return;
     }
+    game_mouse::request_stop();
     // Wait for a host-reported selection rather than persisting a request that might fail.
     let _ = try_send_ctrl(Msg::SelectMonitor { index: index as u8 });
 }
@@ -329,7 +337,15 @@ fn remember_reported_monitor(pref: &mut crate::quality::VdisplayPref, m: &Monito
 
 /// The host sent its display list (any thread, also before the window exists).
 pub fn set_monitors(current: usize, list: &[MonitorDesc]) {
-    *MONITORS.lock().unwrap() = (current, list.to_vec());
+    let mut monitors = MONITORS.lock().unwrap();
+    // The initial list may arrive after a valid game hint for the first frame.
+    if let Some(old) = monitors.1.get(monitors.0)
+        && list.get(current).is_none_or(|new| new.id != old.id || (new.id.is_empty() && current != monitors.0))
+    {
+        game_mouse::request_stop();
+    }
+    *monitors = (current, list.to_vec());
+    drop(monitors);
     crate::macviewer::cursor_changed();
     CLOSING_DISPLAYS.lock().unwrap().retain(|id| list.iter().any(|m| m.is_virtual && &m.id == id));
     if !list.is_empty() {
@@ -635,19 +651,3 @@ pub fn cancel_starting_child(_pid: u32) {}
 pub fn mark_failed(_display: &str) {}
 
 pub fn close_all_detached(_timeout: Duration) {}
-
-/// No game (relative) mouse on the Mac viewer: only absolute motion is sent,
-/// as a Windows viewer does while its capture is off.
-pub(crate) mod game_mouse {
-    pub(crate) fn accepts_motion(relative: bool, tick: Option<u32>, now: u64) -> bool {
-        !relative && tick.is_none_or(|t| u64::from((now as u32).wrapping_sub(t)) <= now)
-    }
-
-    pub(crate) fn connected(_on: bool) {}
-
-    pub(crate) fn begin_hint_stream() -> u32 {
-        0
-    }
-
-    pub(crate) fn remote_hint(_stream: u32, _want: bool) {}
-}

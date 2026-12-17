@@ -18,6 +18,8 @@ use std::{
     },
 };
 
+#[path = "game_mouse.rs"]
+pub(crate) mod game_mouse;
 #[path = "session_menu.rs"]
 mod session_menu;
 use session_menu::{Action, Row};
@@ -105,6 +107,7 @@ impl Handle {
         while shown.len() > 3 {
             shown.pop_front();
         }
+        game_mouse::frame_shown();
         // Still refresh the layer while minimized, but don't mark it as seen.
         if MINIATURIZED.load(Ordering::Acquire) || CLOSED.load(Ordering::Acquire) {
             ShowResult::CommittedHidden
@@ -203,29 +206,26 @@ fn modifier_bit(key: u16) -> Option<u64> {
     })
 }
 
-// AppKit preflight and KeyRouter must both filter via keys::shortcut
-// before the router records a swallowed key-down.
 #[test]
-fn game_mouse_chord_is_forwarded_on_mac() {
-    assert!(!Shortcut::GameMouse.supported_on_current_platform());
+fn game_mouse_chord_toggles_once_and_respects_custom_bindings() {
     let keys = Hotkeys::default();
     let mods = Mods { ctrl: true, alt: true, shift: true, win: false };
     let vk = u32::from(b'G');
-    assert_eq!(keys::shortcut(keys, vk, mods, true), None);
+    assert_eq!(keys::shortcut(keys, vk, mods, true), Some(Shortcut::GameMouse));
     let mut router = KeyRouter::default();
-    for repeat in [false, true] {
-        assert_eq!(router.appkit_down(vk, 0x22, repeat, mods, keys), (None, Route::Remote { scan: 0x22, down: true }));
-    }
-    assert_eq!(router.route(vk, 0x22, false, mods, keys), Route::Remote { scan: 0x22, down: false });
+    assert_eq!(router.appkit_down(vk, 0x22, false, mods, keys), (None, Route::Shortcut(Shortcut::GameMouse)));
+    assert_eq!(router.appkit_down(vk, 0x22, true, mods, keys), (None, Route::Drop));
+    assert_eq!(router.route(vk, 0x22, false, mods, keys), Route::Drop);
     let custom = keys.with(Shortcut::GameMouse, Some("Ctrl+Alt+Shift+K".parse().unwrap())).unwrap();
-    assert_eq!(keys::shortcut(custom, b'K'.into(), mods, true), None);
-    assert_eq!(keys::shortcut(custom, b'Q'.into(), mods, true), Some(Shortcut::Quit));
+    assert_eq!(keys::shortcut(custom, b'K'.into(), mods, true), Some(Shortcut::GameMouse));
+    assert_eq!(keys::shortcut(custom, vk, mods, true), None);
+    let disabled = keys.with(Shortcut::GameMouse, None).unwrap();
+    assert_eq!(router.appkit_down(vk, 0x22, false, mods, disabled), (None, Route::Remote { scan: 0x22, down: true }));
 }
 
 thread_local! {
     static ROUTER: RefCell<KeyRouter> = RefCell::new(KeyRouter::default());
     static HOTKEYS: Cell<Hotkeys> = Cell::new(Hotkeys::default());
-    static RESUME_CLICK: Cell<Option<u8>> = const { Cell::new(None) };
 }
 
 static PROFILE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
@@ -291,6 +291,7 @@ fn reset_keys() {
 }
 
 fn release_all() {
+    game_mouse::stop();
     reset_keys();
     window::send_input(Msg::ReleaseAll);
 }
@@ -312,6 +313,7 @@ fn custom_shortcut(ev: &NSEvent) -> Option<Shortcut> {
 
 fn set_released(released: bool) {
     if released {
+        game_mouse::manual_release(true);
         release_all();
     }
     INPUT_RELEASED.store(released, Ordering::Release);
@@ -340,6 +342,7 @@ fn run_shortcut(action: Shortcut) {
             if result.is_err() { MINIMIZE_LOCAL.store(true, Ordering::Release); }
         }
         Shortcut::Fullscreen => toggle_fullscreen(),
+        Shortcut::GameMouse if window::input() => game_mouse::toggle(),
         Shortcut::Release if window::input() => set_released(true),
         Shortcut::Sas if input_active() && !crate::quality::host_mac() => {
             reset_keys();
@@ -587,6 +590,7 @@ impl PictureView {
         let vk = u32::from(crate::hotkeys::mac::vk(key).unwrap_or(0));
         let mods = local_mods(ev);
         let repeat = down && ev.isARepeat();
+        if key == 0x35 { game_mouse::escape(down, repeat); }
         let (release, route) = ROUTER.with_borrow_mut(|r| {
             if down {
                 r.appkit_down(vk, scan, repeat, mods, HOTKEYS.get())
@@ -611,7 +615,16 @@ impl PictureView {
     }
 
     fn pointer(&self, ev: &NSEvent) {
-        if INPUT_RELEASED.load(Ordering::Acquire) { return; }
+        if !input_active() { return; }
+        if game_mouse::active() {
+            // Mouse-move and drag deltas are already right/down positive.
+            game_mouse::motion(ev.deltaX(), ev.deltaY());
+            return;
+        }
+        self.absolute_pointer(ev);
+    }
+
+    fn absolute_pointer(&self, ev: &NSEvent) {
         let p = self.convertPoint_fromView(ev.locationInWindow(), None);
         let (x, y) = to_stream(self.bounds().size, p);
         window::send_input(Msg::MouseMove { x, y });
@@ -623,16 +636,15 @@ impl PictureView {
                 let p = self.convertPoint_fromView(ev.locationInWindow(), None);
                 if !resume_hit(self.bounds().size, committed_size(), p) { return; }
                 reset_keys();
-                RESUME_CLICK.set(Some(button));
                 set_released(false);
+                game_mouse::resume(self);
             }
             return;
         }
-        if RESUME_CLICK.get() == Some(button) {
-            RESUME_CLICK.set(None);
-            if !down { return; }
-        }
-        self.pointer(ev);
+        if !window::input() || !game_mouse::accept_button(button, down) { return; }
+        // Button events have no motion delta. In game mode an absolute move
+        // here would snap the host pointer back to the local anchor.
+        if !game_mouse::active() { self.absolute_pointer(ev); }
         window::send_input(Msg::MouseButton { button, down });
     }
 }
@@ -1139,6 +1151,13 @@ define_class!(
             } else if action == Some(sel!(toggleLockOnDisconnect:)) {
                 item.setState(on(crate::quality::lock_on_disconnect()));
                 window::input() && window::privacy_allowed() && !window::privacy_screen()
+            } else if action == Some(sel!(toggleGameMouse:)) {
+                let title = tr("游戏鼠标", "Game mouse");
+                let label = HOTKEYS.get().get(Shortcut::GameMouse)
+                    .map_or_else(|| title.to_owned(), |key| format!("{title}    {}", key.label()));
+                item.setTitle(&NSString::from_str(&label));
+                item.setState(on(game_mouse::active()));
+                game_mouse::available()
             } else if action == Some(sel!(sendSas:)) {
                 input_active() && !crate::quality::host_mac()
             } else if action == Some(sel!(sendShortcut:)) {
@@ -1196,7 +1215,6 @@ define_class!(
         fn window_did_resign_key(&self, _n: &NSNotification) {
             // Keys held when the window loses the keyboard would stay down on the host.
             release_all();
-            RESUME_CLICK.set(None);
             reset_local_cursor();
             if let Some(s) = window::STATE.get() {
                 s.focused.store(false, Ordering::Relaxed);
@@ -1206,6 +1224,7 @@ define_class!(
         #[unsafe(method(windowDidMiniaturize:))]
         fn window_did_miniaturize(&self, _n: &NSNotification) {
             MINIATURIZED.store(true, Ordering::Release);
+            game_mouse::stop();
             reset_local_cursor();
         }
 
@@ -1262,8 +1281,14 @@ define_class!(
             reset_local_cursor();
         }
 
+        #[unsafe(method(windowDidMove:))]
+        fn window_did_move(&self, _n: &NSNotification) {
+            game_mouse::stop();
+        }
+
         #[unsafe(method(windowDidResize:))]
         fn window_did_resize(&self, _n: &NSNotification) {
+            game_mouse::stop();
             CURSOR_DIRTY.store(true, Ordering::Relaxed);
         }
     }
@@ -1293,17 +1318,20 @@ define_class!(
             let bindings = HOTKEYS.get();
             let mut shortcuts = String::new();
             for action in Shortcut::ALL {
-                if !action.supported_on_current_platform() { continue; }
                 let title = match action {
                     Shortcut::Boss => tr("最小化 / 恢复本机窗口", "Minimize / restore local windows"),
                     Shortcut::Fullscreen => tr("进入 / 退出全屏", "Toggle fullscreen"),
                     Shortcut::Release if window::input() => tr("释放键鼠，点击画面恢复", "Release input; click to resume"),
                     Shortcut::Sas if window::input() && !crate::quality::host_mac() => tr("发送 Ctrl+Alt+Del", "Send Ctrl+Alt+Del"),
                     Shortcut::Quit => tr("断开连接", "Disconnect"),
+                    Shortcut::GameMouse if window::input() => tr("切换游戏鼠标", "Toggle game mouse"),
                     _ => continue,
                 };
                 let key = bindings.get(action).map_or_else(|| tr("已禁用", "Disabled").to_owned(), |h| h.label());
                 shortcuts.push_str(&format!("{title}   {key}\n"));
+            }
+            if window::input() {
+                shortcuts.push_str(tr("退出游戏鼠标   长按 Esc 一秒\n", "Leave game mouse   Hold Esc for one second\n"));
             }
             shortcuts.push_str(tr(
                 "切换显示器   Ctrl+Option+Shift+← / → / 1–9\n菜单：⌃⌘F 全屏，⌃⌘W / ⌃⌘Q 断开",
@@ -1331,6 +1359,11 @@ define_class!(
         #[unsafe(method(toggleFull:))]
         fn toggle_full(&self, _sender: Option<&AnyObject>) {
             FULLSCREEN_REQ.store(true, Ordering::SeqCst);
+        }
+
+        #[unsafe(method(toggleGameMouse:))]
+        fn toggle_game_mouse(&self, _sender: Option<&AnyObject>) {
+            run_shortcut(Shortcut::GameMouse);
         }
 
         #[unsafe(method(sendSas:))]
@@ -1479,6 +1512,9 @@ fn session(mtm: MainThreadMarker, target: &Target, shortcuts: bool, keep: bool) 
     );
     full.setKeyEquivalentModifierMask(ctl_cmd);
     session.addItem(&full);
+    if window::input() {
+        session.addItem(&item(mtm, tr("游戏鼠标", "Game mouse"), Some(sel!(toggleGameMouse:)), "", Some(target)));
+    }
     let sas = item(
         mtm,
         tr("发送 Ctrl+Alt+Del", "Send Ctrl+Alt+Del"),
@@ -1705,6 +1741,10 @@ fn update_chrome(win: &NSWindow, target: &Target) {
         title = format!("{title} — {why}");
     } else if INPUT_RELEASED.load(Ordering::Acquire) {
         title = format!("{title} — {}", tr("键鼠已释放，点击画面恢复", "Input released; click the picture to resume"));
+    } else if game_mouse::active() {
+        title = format!("{title} — {}", tr("游戏鼠标 · 长按 Esc 退出", "Game mouse · Hold Esc to leave"));
+    } else if game_mouse::show_arrow() {
+        title = format!("{title} — {}", tr("游戏鼠标已关闭，远端仍锁定鼠标", "Game mouse off · Remote pointer still locked"));
     } else if !info.badge.is_empty() {
         title = format!("{title} — {}", info.badge);
     }
@@ -1724,7 +1764,7 @@ fn reset_local_cursor() {
 /// Snapshot the image before calling AppKit. A missing shape is not a hide request.
 fn build_cursor(view: &PictureView) -> Option<Retained<NSCursor>> {
     use window::CursorChoice;
-    if INPUT_RELEASED.load(Ordering::Acquire) {
+    if INPUT_RELEASED.load(Ordering::Acquire) || game_mouse::show_arrow() {
         return Some(NSCursor::arrowCursor());
     }
     let choice = window::CURSORS.lock().unwrap().as_ref().map(window::Cursors::choice);
@@ -1866,7 +1906,7 @@ pub fn run_loop() {
     loop {
         autoreleasepool(|_| {
             let app = NSApplication::sharedApplication(mtm);
-            let until = NSDate::dateWithTimeIntervalSinceNow(0.03);
+            let until = NSDate::dateWithTimeIntervalSinceNow(game_mouse::wait_seconds());
             let mode = unsafe { NSDefaultRunLoopMode };
             if let Some(ev) = app.nextEventMatchingMask_untilDate_inMode_dequeue(NSEventMask::Any, Some(&until), mode, true) {
                 app.sendEvent(&ev);
@@ -1905,6 +1945,7 @@ pub fn run_loop() {
             {
                 win.toggleFullScreen(None);
             }
+            game_mouse::sync(&win, &view);
             if CHROME_DIRTY.swap(false, Ordering::Relaxed) {
                 update_chrome(&win, &target);
             }
@@ -1929,6 +1970,7 @@ pub fn run_loop() {
             break;
         }
     }
+    game_mouse::stop();
     let released = UI.with_borrow_mut(Option::take);
     drop(released);
     let layer = {

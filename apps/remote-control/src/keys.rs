@@ -151,7 +151,7 @@ impl Mods {
 
 pub(crate) fn shortcut(keys: Hotkeys, vk: u32, mods: Mods, boss: bool) -> Option<Action> {
     Action::ALL.into_iter().find(|&a| {
-        a.supported_on_current_platform() && (a != Action::Boss || boss)
+        (a != Action::Boss || boss)
             && keys.get(a).is_some_and(|h| h.matches(vk, mods.bits()))
     })
 }
@@ -400,16 +400,9 @@ mod tests {
         for (vk, s) in [(0xA2, 0x1D), (0xA4, 0x38), (0xA0, 0x2A)] {
             assert!(matches!(route(&mut r, vk, s, true, NONE), Route::Remote { .. }));
         }
-        #[cfg(not(target_os = "macos"))]
-        {
-            assert_eq!(route(&mut r, b'G'.into(), 0x22, true, NONE), Route::Shortcut(Action::GameMouse));
-            assert_eq!(route(&mut r, b'G'.into(), 0x22, true, NONE), Route::Drop);
-            assert_eq!(route(&mut r, b'G'.into(), 0x22, false, NONE), Route::Drop);
-        }
-        #[cfg(target_os = "macos")]
-        for down in [true, true, false] {
-            assert_eq!(route(&mut r, b'G'.into(), 0x22, down, NONE), Route::Remote { scan: 0x22, down });
-        }
+        assert_eq!(route(&mut r, b'G'.into(), 0x22, true, NONE), Route::Shortcut(Action::GameMouse));
+        assert_eq!(route(&mut r, b'G'.into(), 0x22, true, NONE), Route::Drop);
+        assert_eq!(route(&mut r, b'G'.into(), 0x22, false, NONE), Route::Drop);
         assert_eq!(route(&mut r, VK_Z, 0x2C, true, NONE), Route::Shortcut(Action::Release));
         r.clear();
         // Ctrl and Alt were held before the hook; Shift goes through it.

@@ -424,10 +424,10 @@ pub(super) fn run_inner(a: &ViewArgs) -> Result<()> {
             } else {
                 crate::proto::CAN_PRIVATE_POPOUT | if a.view_only { 0 } else { crate::proto::CAN_VDISPLAY_MEMORY }
             };
-        // The Mac viewer has no game mouse, lock-key sync, pop-out windows or
-        // virtual display menu: it never asks for them.
+        // The Mac viewer supports relative input but not lock-key sync,
+        // pop-out windows or virtual display memory.
         #[cfg(not(windows))]
-        let caps = caps & !(crate::proto::CAN_RELATIVE_MOUSE | crate::proto::CAN_LOCK_KEYS
+        let caps = caps & !(crate::proto::CAN_LOCK_KEYS
             | crate::proto::CAN_DETACHED_DISPLAY | crate::proto::CAN_PRIVATE_POPOUT | crate::proto::CAN_VDISPLAY_MEMORY);
         run_connected(&rt, a, Route { link, ep: ep.clone(), target, relay_only }, &conn, t_start, caps, proof)
     });
