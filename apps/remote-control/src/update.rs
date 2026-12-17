@@ -589,6 +589,14 @@ fn canonical_state_dir(explicit: Option<&Path>, target: &Path, service: bool) ->
     if let Some(dir) = explicit {
         return dir.to_path_buf();
     }
+    // Even the delayed startup cleanup creates update.lock. Writing it
+    // beside a bundled executable breaks the macOS resource seal. Keep
+    // independent journals for installed and development copies of the app.
+    #[cfg(target_os = "macos")]
+    if target.parent().is_some_and(|p| p.ends_with("Contents/MacOS")) {
+        let id = Sha256::digest(target.as_os_str().as_encoded_bytes());
+        return crate::service::user_data_dir().join("updates").join(encode_hex(&id));
+    }
     target.parent().map(Path::to_path_buf).unwrap_or_else(crate::service::data_dir)
 }
 
@@ -1473,6 +1481,18 @@ mod tests {
         std::fs::write(&bad, &pe).unwrap();
         assert!(verify_pe_header(&bad).is_ok());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn bundled_update_lock_is_outside_the_signature_and_specific_to_each_copy() {
+        let exe = Path::new("/Applications/Remote Control.app/Contents/MacOS/remote-control");
+        let dev = Path::new("/tmp/dev/Remote Control.app/Contents/MacOS/remote-control");
+        let state = canonical_state_dir(None, exe, false);
+        assert!(state.starts_with(crate::service::user_data_dir().join("updates")));
+        assert_ne!(state, canonical_state_dir(None, dev, false));
+        assert_eq!(canonical_state_dir(Some(&state), dev, false), state);
+        assert_eq!(canonical_state_dir(None, Path::new("/tmp/bin/remote-control"), false), Path::new("/tmp/bin"));
     }
 
     #[test]
