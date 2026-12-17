@@ -1,20 +1,39 @@
 //! AppKit owns the cursor only while the focused picture accepts input.
 //! The network thread only publishes intent. AppKit reconciles it in run_loop.
 use super::*;
-use crate::game_mouse_state::{AutoAction, AutoState, CONNECTED, HINT, set_active};
+use crate::game_mouse_state::{CONNECTED, HINT, set_active};
 pub(super) use crate::game_mouse_state::active;
 use objc2_core_graphics::{
     CGAssociateMouseAndMouseCursorPosition, CGDisplayBounds, CGError, CGMainDisplayID,
     CGWarpMouseCursorPosition,
 };
 use objc2_quartz_core::{CATextLayer, kCAAlignmentCenter};
+use std::sync::atomic::AtomicU64;
 use std::time::{Duration, Instant};
 
 static RESET: AtomicBool = AtomicBool::new(false);
 static FRAME: AtomicBool = AtomicBool::new(false);
+// Zero for normal MouseDelta. Otherwise the physical display size, not the
+// downscaled stream or Retina view size. Published before enabling capture.
+static CENTER_SIZE: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Choice {
+    Auto,        // Follow explicit host pointer-lock hints.
+    Fullscreen,  // Also handle games which keep the Windows cursor unclipped.
+    Relative,    // Force raw relative input, including in windowed games.
+}
+
+#[derive(Clone, Copy)]
+struct Scan {
+    revision: u64,
+    requested: Instant,
+    confirmed: Option<Instant>,
+}
 
 thread_local! {
-    static AUTO: Cell<AutoState> = const { Cell::new(AutoState::DEFAULT) };
+    static CHOICE: Cell<Choice> = const { Cell::new(Choice::Auto) };
+    static SCAN: Cell<Option<Scan>> = const { Cell::new(None) };
     static ESC: Cell<Option<Instant>> = const { Cell::new(None) };
     static BUTTONS: Cell<u8> = const { Cell::new(0) };
     static MOTION: Cell<Motion> = Cell::new(Motion::default());
@@ -30,7 +49,10 @@ pub(crate) fn begin_hint_stream() -> u32 {
 }
 
 pub(crate) fn remote_hint(stream: u32, want: bool) {
-    HINT.lock().unwrap().update(stream, want);
+    if HINT.lock().unwrap().update(stream, want) {
+        cursor_changed();
+        refresh_chrome();
+    }
 }
 
 pub(crate) fn connected(on: bool) {
@@ -51,6 +73,74 @@ pub(crate) fn accepts_motion(relative: bool, tick: Option<u32>, now: u64) -> boo
         && crate::game_mouse_state::accepts_motion(relative, tick, now)
 }
 
+// The Windows host converts normalized coordinates with integer truncation
+// over [0, pixels-1]. Choose the first wire value mapping to the desired pixel.
+fn center_axis(pixels: u32, step: i16) -> u16 {
+    let last = i64::from(pixels.saturating_sub(1).max(1));
+    let px = (i64::from(pixels / 2) + i64::from(step)).clamp(0, last);
+    (px as u64 * 65535).div_ceil(last as u64) as u16
+}
+
+fn wire_motion(size: u64, dx: i16, dy: i16) -> Msg {
+    if size == 0 { return Msg::MouseDelta { dx, dy }; }
+    Msg::MouseMove { x: center_axis((size >> 32) as u32, dx), y: center_axis(size as u32, dy) }
+}
+
+/// Convert only after filtering and coalescing: two equal offsets represent
+/// two turns. An ordinary desktop move to the same pixel can be discarded.
+pub(crate) fn prepare_wire(msg: &mut Msg) {
+    if let Msg::MouseDelta { dx, dy } = *msg {
+        *msg = wire_motion(CENTER_SIZE.load(Ordering::Acquire), dx, dy);
+    }
+}
+
+fn fullscreen_app(list: &[crate::proto::WindowDesc], display: usize) -> bool {
+    // The host enumerates in Z-order. Ignore minimized windows, but do not
+    // look through a foreground dialog or a window on a different display.
+    list.iter().find(|w| !w.minimized).is_some_and(|w| {
+        usize::from(w.monitor) == display && w.rx == 0 && w.ry == 0
+            && w.rw == u16::MAX && w.rh == u16::MAX
+    })
+}
+
+impl Scan {
+    fn observe(&mut self, revision: u64, list: &[crate::proto::WindowDesc], display: usize, now: Instant) {
+        self.revision = revision;
+        self.confirmed = fullscreen_app(list, display).then_some(now);
+    }
+
+    fn current(&self, now: Instant) -> bool {
+        self.confirmed.is_some_and(|t| now.duration_since(t) <= Duration::from_secs(2))
+    }
+}
+
+fn stop_scan() {
+    if SCAN.take().is_some() { window::request_remote_windows(false); }
+}
+
+// Desktop viewers get one snapshot per WatchWindows(LIST), not a live
+// subscription. Only request metadata while the user has opted in and this
+// window has focus. Discard stale snapshots on release or a missed reply.
+fn fullscreen_size() -> Option<u64> {
+    let now = Instant::now();
+    let mut scan = SCAN.get().unwrap_or_else(|| {
+        let revision = window::remote_windows_revision();
+        window::request_remote_windows(true);
+        Scan { revision, requested: now, confirmed: None }
+    });
+    if let Some((revision, windows)) = window::remote_windows_since(scan.revision) {
+        scan.observe(revision, &windows, window::monitors().0, now);
+    }
+    if now.duration_since(scan.requested) >= Duration::from_millis(800) {
+        window::request_remote_windows(true);
+        scan.requested = now;
+    }
+    SCAN.set(Some(scan));
+    if !scan.current(now) { return None; }
+    let (width, height) = window::display_size()?;
+    Some((u64::from(width) << 32) | u64::from(height))
+}
+
 pub(super) fn frame_shown() {
     FRAME.store(true, Ordering::Release);
 }
@@ -67,8 +157,8 @@ fn focused(win: &NSWindow, view: &PictureView) -> bool {
         && win.firstResponder().is_some_and(|r| std::ptr::eq(&*r, view as &NSResponder))
 }
 
-fn start(win: &NSWindow, view: &PictureView, manual: bool) -> bool {
-    if active() || !available() || (!manual && !input_active()) || !focused(win, view)
+fn start(win: &NSWindow, view: &PictureView, manual: bool, center: u64) -> bool {
+    if active() || !available() || !input_active() || !focused(win, view)
         || RESET.load(Ordering::Acquire)
     {
         return false;
@@ -90,28 +180,20 @@ fn start(win: &NSWindow, view: &PictureView, manual: bool) -> bool {
         let quartz = NSPoint::new(pt.x, CGDisplayBounds(CGMainDisplayID()).size.height - pt.y);
         if CGWarpMouseCursorPosition(quartz) != CGError::Success { return false; }
     }
-    if !manual {
-        let hint = HINT.lock().unwrap();
-        if !hint.want || hint.suppressed { return false; }
-    }
     let result = CGAssociateMouseAndMouseCursorPosition(false);
     if result != CGError::Success {
         log!("game mouse: could not detach cursor: {result:?}");
         return false;
     }
     NSCursor::hide();
+    CENTER_SIZE.store(center, Ordering::Release);
     set_active(true);
-    let mut state = AUTO.get();
-    if manual {
-        state.on_manual_start(true);
-        if !input_active() { set_released(false); }
-    }
-    AUTO.set(state);
+    log!("game mouse: capture started ({})", if center == 0 { "relative" } else { "screen center" });
     window::set_host_cursor(None);
     cursor_changed();
     refresh_chrome();
     if manual || !AUTO_NOTIFIED.replace(true) {
-        notice(view, tr("游戏鼠标已开启 · 长按 Esc 退出", "Game mouse on · Hold Esc to leave"));
+        notice(view, capture_label());
     }
     true
 }
@@ -122,9 +204,7 @@ fn end_capture(release_buttons: bool) {
     let result = CGAssociateMouseAndMouseCursorPosition(true);
     NSCursor::unhide();
     if result != CGError::Success { log!("game mouse: could not restore cursor: {result:?}"); }
-    let mut state = AUTO.get();
-    state.on_stop();
-    AUTO.set(state);
+    log!("game mouse: capture stopped (motion queued: {})", MOTION.get().last.is_some());
     MOTION.set(Motion::default());
     ESC.set(None);
     clear_notice();
@@ -141,54 +221,69 @@ fn end_capture(release_buttons: bool) {
 }
 
 pub(super) fn stop() {
+    stop_scan();
     end_capture(true);
 }
 
-pub(super) fn manual_release(release_input: bool) {
-    let mut state = AUTO.get();
+pub(super) fn enabled() -> bool {
+    let hint = *HINT.lock().unwrap();
+    CHOICE.get() != Choice::Auto || active() || (hint.want && !hint.suppressed)
+}
+
+pub(super) fn forced_relative() -> bool { CHOICE.get() == Choice::Relative }
+
+pub(super) fn capture_label() -> &'static str {
+    if CENTER_SIZE.load(Ordering::Acquire) != 0 {
+        tr("游戏鼠标 · 屏幕中心 · 长按 Esc 退出", "Game mouse · Screen center · Hold Esc to leave")
+    } else {
+        tr("游戏鼠标 · 相对移动 · 长按 Esc 退出", "Game mouse · Relative · Hold Esc to leave")
+    }
+}
+
+pub(super) fn show_arrow() -> bool { HINT.lock().unwrap().suppressed }
+
+fn disable() {
+    CHOICE.set(Choice::Auto);
     {
         let mut hint = HINT.lock().unwrap();
         hint.suppressed = hint.want;
-        state.remote_want = hint.want;
-        state.on_manual_release(release_input, active());
     }
-    AUTO.set(state);
     stop();
+    clear_notice();
     cursor_changed();
     refresh_chrome();
 }
 
-pub(super) fn show_arrow() -> bool {
-    let state = AUTO.get();
-    state.auto_suppressed && state.remote_want && !state.rearm_on_click
+pub(super) fn toggle() {
+    if enabled() { disable(); return; }
+    if crate::quality::host_mac() { toggle_relative(); return; }
+    if !available() { return; }
+    let Some((win, view)) = current_view() else { return };
+    win.makeFirstResponder(Some(&view));
+    if !input_active() { set_released(false); }
+    HINT.lock().unwrap().suppressed = false;
+    CHOICE.set(Choice::Fullscreen);
+    AUTO_NOTIFIED.set(false);
+    notice(&view, tr("游戏鼠标待命 · 进入全屏游戏后锁定", "Game mouse ready · Waiting for full screen"));
+    refresh_chrome();
 }
 
-pub(super) fn toggle() {
-    if active() {
-        manual_release(false);
-        return;
-    }
-    let Some((win, view)) = UI.with_borrow(|ui| ui.as_ref().map(|u| (u.window.clone(), u.view.clone()))) else { return };
+fn current_view() -> Option<(Retained<NSWindow>, Retained<PictureView>)> {
+    UI.with_borrow(|ui| ui.as_ref().map(|u| (u.window.clone(), u.view.clone())))
+}
+
+pub(super) fn toggle_relative() {
+    if forced_relative() { disable(); return; }
     if !available() { return; }
+    let Some((win, view)) = current_view() else { return };
     win.makeFirstResponder(Some(&view));
-    if start(&win, &view, true) {
+    if !input_active() { set_released(false); }
+    stop();
+    if start(&win, &view, true, 0) {
         HINT.lock().unwrap().suppressed = false;
+        CHOICE.set(Choice::Relative);
     } else {
         notice(&view, tr("游戏鼠标未开启，请点击画面后重试", "Click the picture and retry Game mouse"));
-    }
-}
-
-pub(super) fn resume(view: &PictureView) {
-    let mut state = AUTO.get();
-    if !state.take_rearm() { return; }
-    AUTO.set(state);
-    let want = {
-        let mut hint = HINT.lock().unwrap();
-        hint.suppressed = false;
-        hint.want
-    };
-    if let Some(win) = view.window() {
-        start(&win, view, !want);
     }
 }
 
@@ -196,7 +291,7 @@ pub(super) fn resume(view: &PictureView) {
 pub(super) fn escape(down: bool, repeat: bool) {
     if !down {
         // Key-up can arrive between the one-second deadline and the next UI tick.
-        if escape_due(ESC.take()) { manual_release(false); }
+        if escape_due(ESC.take()) { disable(); }
     } else if !repeat && active() {
         ESC.set(Some(Instant::now()));
     }
@@ -213,32 +308,35 @@ pub(super) fn sync(win: &NSWindow, view: &PictureView) {
     }
     if RESET.swap(false, Ordering::AcqRel) {
         stop();
-        AUTO.set(AutoState::DEFAULT);
+        CHOICE.set(Choice::Auto);
+        clear_notice();
         cursor_changed();
         refresh_chrome();
     }
-    if active() && (!available() || !focused(win, view)) {
+    if escape_due(ESC.get()) { disable(); }
+    let hint = *HINT.lock().unwrap();
+    if !active() && CHOICE.get() == Choice::Auto && (!hint.want || hint.suppressed) {
+        return;
+    }
+    if !available() || !input_active() || !focused(win, view) {
         stop();
         return;
     }
-    if escape_due(ESC.get()) {
-        manual_release(false);
+    // Prefer an explicit lock signal. After seeing one, follow its release
+    // into in-game menus even though the game window still fills the display.
+    let center = if (hint.want && !hint.suppressed) || forced_relative() {
+        if CHOICE.get() == Choice::Fullscreen { CHOICE.set(Choice::Auto); }
+        stop_scan();
+        Some(0)
+    } else if CHOICE.get() == Choice::Fullscreen {
+        fullscreen_size()
+    } else { None };
+    if active() && center != Some(CENTER_SIZE.load(Ordering::Acquire)) {
+        // A game can switch cursor modes in the middle of a physical drag.
+        end_capture(false);
     }
-    let hint = *HINT.lock().unwrap();
-    let mut state = AUTO.get();
-    let before = show_arrow();
-    state.auto_suppressed = hint.suppressed;
-    let action = state.on_remote(hint.want, active());
-    AUTO.set(state);
-    if before != show_arrow() {
-        cursor_changed();
-        refresh_chrome();
-    }
-    match action {
-        AutoAction::StartAuto => { start(win, view, false); }
-        // A game can hide/show its cursor in the middle of a physical drag.
-        AutoAction::Stop => end_capture(false),
-        AutoAction::None => {}
+    if !active() && let Some(size) = center {
+        start(win, view, false, size);
     }
     if MOTION.get().due() { flush(); }
 }
@@ -288,7 +386,19 @@ impl Motion {
     }
 }
 
-pub(super) fn motion(dx: f64, dy: f64) {
+// A detached cursor need not move between NSView hit tests. Read the
+// deltas once from the session application queue, including button drags.
+pub(super) fn event(ev: &NSEvent) {
+    use objc2_app_kit::NSEventType as Kind;
+    if !active() || !input_active() || RESET.load(Ordering::Acquire) { return; }
+    if !matches!(ev.r#type(), Kind::MouseMoved | Kind::LeftMouseDragged | Kind::RightMouseDragged | Kind::OtherMouseDragged) {
+        return;
+    }
+    if !window::STATE.get().is_some_and(|s| s.focused.load(Ordering::Relaxed)) { return; }
+    motion(ev.deltaX(), ev.deltaY());
+}
+
+fn motion(dx: f64, dy: f64) {
     if !CONNECTED.load(Ordering::Acquire) { return; }
     let mut m = MOTION.get();
     m.add(dx, dy);
@@ -347,6 +457,52 @@ fn notice(view: &PictureView, text: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn center_offsets_round_trip_through_windows_pixel_mapping() {
+        for pixels in [1280, 1920, 2160, 3840, 5121, 7680] {
+            for step in [i16::MIN, -24, -1, 0, 1, 24, i16::MAX] {
+                let wire = center_axis(pixels, step);
+                let pixel = u32::from(wire) * (pixels - 1) / 65535;
+                let expected = (pixels as i32 / 2 + i32::from(step)).clamp(0, pixels as i32 - 1);
+                assert_eq!(pixel, expected as u32);
+            }
+        }
+    }
+
+    #[test]
+    fn center_uses_physical_pixels_and_relative_mode_keeps_signed_deltas() {
+        assert_eq!(wire_motion(0, 24, -1), Msg::MouseDelta { dx: 24, dy: -1 });
+        let Msg::MouseMove { x, y } = wire_motion((3840 << 32) | 2160, 24, -1) else { panic!("expected center offset") };
+        assert_eq!(u32::from(x) * 3839 / 65535, 1920 + 24);
+        assert_eq!(u32::from(y) * 2159 / 65535, 1080 - 1);
+    }
+
+    #[test]
+    fn only_the_front_fullscreen_window_on_this_display_qualifies() {
+        use crate::proto::WindowDesc;
+        let game = WindowDesc { rw: u16::MAX, rh: u16::MAX, ..Default::default() };
+        let app = WindowDesc { rh: 64400, ..game.clone() };
+        let mini = WindowDesc { minimized: true, ..game.clone() };
+        assert!(!fullscreen_app(&[], 0));
+        assert!(!fullscreen_app(std::slice::from_ref(&game), 1));
+        assert!(!fullscreen_app(&[app, game.clone()], 0));
+        assert!(!fullscreen_app(std::slice::from_ref(&mini), 0));
+        assert!(fullscreen_app(&[mini, game], 0));
+    }
+
+    #[test]
+    fn desktop_return_or_missing_replies_release_center_capture() {
+        let now = Instant::now();
+        let game = crate::proto::WindowDesc { rw: u16::MAX, rh: u16::MAX, ..Default::default() };
+        let mut scan = Scan { revision: 0, requested: now, confirmed: None };
+        assert!(!scan.current(now));
+        scan.observe(1, &[game], 0, now);
+        assert!(scan.current(now + Duration::from_millis(1000)));
+        assert!(!scan.current(now + Duration::from_secs(3)));
+        scan.observe(2, &[], 0, now);
+        assert!(!scan.current(now));
+    }
 
     #[test]
     fn small_motion_survives_flushes_and_direction_changes() {

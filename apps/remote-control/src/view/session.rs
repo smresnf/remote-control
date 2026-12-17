@@ -256,6 +256,10 @@ pub(super) fn run_connected(
                     }
                     if let Some(s) = current.as_mut() {
                         wire.clear();
+                        #[cfg(target_os = "macos")]
+                        for p in &mut batch {
+                            window::game_mouse::prepare_wire(&mut p.msg);
+                        }
                         encode_stamped_batch(&mut wire, batch.drain(..));
                         if s.write_all(&wire).await.is_err() {
                             window::enable_lock_keys(false);

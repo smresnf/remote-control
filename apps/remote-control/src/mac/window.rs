@@ -254,6 +254,12 @@ pub fn monitors_list() -> (usize, Vec<MonitorDesc>) {
     MONITORS.lock().unwrap().clone()
 }
 
+pub(crate) fn display_size() -> Option<(u32, u32)> {
+    let (current, list) = &*MONITORS.lock().unwrap();
+    let m = list.get(*current)?;
+    (m.width > 1 && m.height > 1).then_some((m.width, m.height))
+}
+
 pub fn set_remote_windows(list: Vec<WindowDesc>) {
     {
         let mut snapshot = REMOTE_WINDOWS.lock().unwrap();

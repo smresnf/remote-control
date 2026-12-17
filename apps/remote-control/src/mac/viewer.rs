@@ -313,7 +313,6 @@ fn custom_shortcut(ev: &NSEvent) -> Option<Shortcut> {
 
 fn set_released(released: bool) {
     if released {
-        game_mouse::manual_release(true);
         release_all();
     }
     INPUT_RELEASED.store(released, Ordering::Release);
@@ -615,11 +614,12 @@ impl PictureView {
     }
 
     fn pointer(&self, ev: &NSEvent) {
-        if !input_active() { return; }
-        if game_mouse::active() {
-            // Mouse-move and drag deltas are already right/down positive.
-            game_mouse::motion(ev.deltaX(), ev.deltaY());
-            return;
+        if !input_active() || game_mouse::active() { return; }
+        // Coming back from the menu, the first event inside the picture can
+        // start capture. Do not send its absolute location to a waiting game.
+        if game_mouse::enabled() && let Some(win) = self.window() {
+            game_mouse::sync(&win, self);
+            if game_mouse::active() { return; }
         }
         self.absolute_pointer(ev);
     }
@@ -637,7 +637,6 @@ impl PictureView {
                 if !resume_hit(self.bounds().size, committed_size(), p) { return; }
                 reset_keys();
                 set_released(false);
-                game_mouse::resume(self);
             }
             return;
         }
@@ -1156,7 +1155,10 @@ define_class!(
                 let label = HOTKEYS.get().get(Shortcut::GameMouse)
                     .map_or_else(|| title.to_owned(), |key| format!("{title}    {}", key.label()));
                 item.setTitle(&NSString::from_str(&label));
-                item.setState(on(game_mouse::active()));
+                item.setState(on(game_mouse::enabled()));
+                game_mouse::available()
+            } else if action == Some(sel!(toggleRelativeMouse:)) {
+                item.setState(on(game_mouse::forced_relative()));
                 game_mouse::available()
             } else if action == Some(sel!(sendSas:)) {
                 input_active() && !crate::quality::host_mac()
@@ -1366,6 +1368,11 @@ define_class!(
             run_shortcut(Shortcut::GameMouse);
         }
 
+        #[unsafe(method(toggleRelativeMouse:))]
+        fn toggle_relative_mouse(&self, _sender: Option<&AnyObject>) {
+            game_mouse::toggle_relative();
+        }
+
         #[unsafe(method(sendSas:))]
         fn send_sas(&self, _sender: Option<&AnyObject>) {
             run_shortcut(Shortcut::Sas);
@@ -1512,8 +1519,12 @@ fn session(mtm: MainThreadMarker, target: &Target, shortcuts: bool, keep: bool) 
     );
     full.setKeyEquivalentModifierMask(ctl_cmd);
     session.addItem(&full);
+    let mut pc_only = Vec::new();
     if window::input() {
         session.addItem(&item(mtm, tr("游戏鼠标", "Game mouse"), Some(sel!(toggleGameMouse:)), "", Some(target)));
+        let raw = item(mtm, tr("强制相对移动", "Force relative movement"), Some(sel!(toggleRelativeMouse:)), "", Some(target));
+        session.addItem(&raw);
+        pc_only.push(raw);
     }
     let sas = item(
         mtm,
@@ -1600,7 +1611,8 @@ fn session(mtm: MainThreadMarker, target: &Target, shortcuts: bool, keep: bool) 
     close.setKeyEquivalentModifierMask(ctl_cmd);
     session.addItem(&close);
 
-    let items = HostMenus { pc_only: vec![sas, cmd, cmd_sep], mac_only: vec![keys_item] };
+    pc_only.extend([sas, cmd, cmd_sep]);
+    let items = HostMenus { pc_only, mac_only: vec![keys_item] };
     items.show(crate::quality::host_mac());
     if keep {
         target.ivars().sessions.borrow_mut().push(items);
@@ -1742,7 +1754,9 @@ fn update_chrome(win: &NSWindow, target: &Target) {
     } else if INPUT_RELEASED.load(Ordering::Acquire) {
         title = format!("{title} — {}", tr("键鼠已释放，点击画面恢复", "Input released; click the picture to resume"));
     } else if game_mouse::active() {
-        title = format!("{title} — {}", tr("游戏鼠标 · 长按 Esc 退出", "Game mouse · Hold Esc to leave"));
+        title = format!("{title} — {}", game_mouse::capture_label());
+    } else if game_mouse::enabled() {
+        title = format!("{title} — {}", tr("游戏鼠标待命", "Game mouse ready"));
     } else if game_mouse::show_arrow() {
         title = format!("{title} — {}", tr("游戏鼠标已关闭，远端仍锁定鼠标", "Game mouse off · Remote pointer still locked"));
     } else if !info.badge.is_empty() {
@@ -1770,6 +1784,7 @@ fn build_cursor(view: &PictureView) -> Option<Retained<NSCursor>> {
     let choice = window::CURSORS.lock().unwrap().as_ref().map(window::Cursors::choice);
     let img = match choice {
         None | Some(CursorChoice::Arrow) => return Some(NSCursor::arrowCursor()),
+        Some(CursorChoice::Hidden) if !game_mouse::active() && !fullscreen() => return Some(NSCursor::arrowCursor()),
         Some(CursorChoice::Hidden) => {
             let clear = cg_image_bgra(&[0; 4], 1, 1)?;
             let empty = NSImage::initWithCGImage_size(NSImage::alloc(), &clear, NSSize::new(1.0, 1.0));
@@ -1909,6 +1924,7 @@ pub fn run_loop() {
             let until = NSDate::dateWithTimeIntervalSinceNow(game_mouse::wait_seconds());
             let mode = unsafe { NSDefaultRunLoopMode };
             if let Some(ev) = app.nextEventMatchingMask_untilDate_inMode_dequeue(NSEventMask::Any, Some(&until), mode, true) {
+                game_mouse::event(&ev);
                 app.sendEvent(&ev);
             }
             let mac = crate::quality::host_mac();

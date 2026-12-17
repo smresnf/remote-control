@@ -369,6 +369,19 @@ mod tests {
     }
 
     #[test]
+    fn coalesce_ctrl_preserves_repeated_game_turns_before_wire_conversion() {
+        let mut batch: Vec<_> = (0..24).map(|i| StampedMsg {
+            msg: Msg::MouseDelta { dx: 24, dy: -1 }, tick_ms: Some(i),
+        }).collect();
+        coalesce_ctrl(&mut batch);
+        assert_eq!(batch.len(), 24);
+        for (i, item) in batch.iter().enumerate() {
+            assert_eq!(item.tick_ms, Some(i as u32));
+            assert_eq!(item.msg, Msg::MouseDelta { dx: 24, dy: -1 });
+        }
+    }
+
+    #[test]
     fn coalesce_ctrl_merges_adjacent_mouse_moves_and_keeps_latest_tick() {
         let mut batch = vec![
             StampedMsg { msg: Msg::MouseMove { x: 10, y: 10 }, tick_ms: Some(100) },
